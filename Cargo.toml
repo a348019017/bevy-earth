@@ -1,0 +1,35 @@
+[package]
+name = "bevy-earth"
+version = "0.1.0"
+edition = "2021"
+description = "A Cesium-like 3D Earth engine built with Bevy"
+
+[dependencies]
+bevy = "0.13"
+glam = { version = "0.26", features = ["f64"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+image = "0.25"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+futures = "0.3"
+rustc-hash = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.2", features = ["js"] }
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
