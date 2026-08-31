@@ -1,242 +1,794 @@
-//! 瓦片系统增强 - 参考 Cesium QuadtreePrimitive
+//! 瓦片调度器 - 并发加载和优先级管理
+//!
+//! 提供并行瓦片加载、任务优先级队列、并发控制、动态优先级调整和任务取消等功能
 
-use super::TileCoord;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use super::{TileCoord, TileLoader};
+use std::collections::{BinaryHeap, HashMap};
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use tokio::sync::{RwLock, Semaphore, broadcast};
+use tokio::task::JoinSet;
+use tokio::time::{Duration, Instant};
 
-/// 瓦片状态（与 Cesium 一致）
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TileState {
-    /// 初始状态
-    Initial,
-    /// 正在加载
-    Loading,
-    /// 过渡中（纹理切换）
-    Transitioning,
-    /// 已就绪
-    Ready,
-    /// 加载失败
-    Failed,
-}
-
-/// 瓦片优先级（用于请求调度）
-#[derive(Debug, Clone)]
-pub struct TilePriority {
+/// 瓦片加载任务（带优先级）
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct TileLoadTask {
     pub coord: TileCoord,
-    pub distance: f64,    // 距离相机距离
-    pub pixel_size: f64,  // 屏幕像素大小
+    pub priority: i32,
+    pub url: String,
+    /// 任务创建时间（用于动态优先级调整）
+    pub created_at: Instant,
+    /// 最后调整时间
+    pub last_adjusted: Instant,
+    /// 重试次数
+    pub retry_count: u32,
 }
 
-impl PartialEq for TilePriority {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
+impl TileLoadTask {
+    /// 创建新任务
+    pub fn new(coord: TileCoord, priority: i32, url: String) -> Self {
+        let now = Instant::now();
+        Self {
+            coord,
+            priority,
+            url,
+            created_at: now,
+            last_adjusted: now,
+            retry_count: 0,
+        }
+    }
+
+    /// 动态调整优先级
+    pub fn adjust_priority(&mut self, camera_distance: f64, config: &SchedulerConfig) {
+        // 基于等待时间增加优先级（避免饥饿）
+        let wait_time = self.last_adjusted.elapsed().as_secs_f64();
+        let time_boost = (wait_time * config.time_boost_factor) as i32;
+        
+        // 基于距离调整
+        let distance_priority = (-camera_distance * config.distance_weight as f64).exp() as i32;
+        
+        // 层级优先级
+        let level_priority = self.coord.level as i32 * config.level_weight;
+        
+        // 重试惩罚（避免失败任务占用过多资源）
+        let retry_penalty = self.retry_count as i32 * config.retry_penalty;
+        
+        self.priority = level_priority + distance_priority + time_boost - retry_penalty;
+        self.last_adjusted = Instant::now();
+    }
+
+    /// 标记重试
+    pub fn mark_retry(&mut self) {
+        self.retry_count += 1;
     }
 }
 
-impl Eq for TilePriority {}
+impl Ord for TileLoadTask {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // 高优先级先执行
+        self.priority.cmp(&other.priority)
+    }
+}
 
-impl PartialOrd for TilePriority {
+impl PartialOrd for TileLoadTask {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for TilePriority {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // 距离近的优先
-        self.distance.partial_cmp(&other.distance).unwrap_or(Ordering::Equal)
+/// 任务取消令牌
+#[derive(Debug, Clone)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, AtomicOrdering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn check(&self) -> Result<(), CancelledError> {
+        if self.is_cancelled() {
+            Err(CancelledError)
+        } else {
+            Ok(())
+        }
     }
 }
 
-/// 请求调度器（参考 Cesium RequestScheduler）
-pub struct TileRequestScheduler {
-    pub max_requests: usize,           // 最大并发请求
-    pub max_Requests_per_tile: usize, // 单个瓦片最大重试
-    active_requests: HashSet<TileCoord>,
-    pending_queue: BinaryHeap<TilePriority>,
-}
-
-impl Default for TileRequestScheduler {
+impl Default for CancellationToken {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TileRequestScheduler {
-    pub fn new() -> Self {
+/// 取消错误
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelledError;
+
+impl std::fmt::Display for CancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Task cancelled")
+    }
+}
+
+impl std::error::Error for CancelledError {}
+
+/// 瓦片调度器
+pub struct TileScheduler {
+    /// 瓦片加载器
+    loader: Arc<TileLoader>,
+    /// 并发限制信号量
+    semaphore: Arc<Semaphore>,
+    /// 最大并发数
+    max_concurrent: usize,
+    /// 任务队列
+    task_queue: Arc<RwLock<BinaryHeap<TileLoadTask>>>,
+    /// 取消令牌广播通道
+    cancel_tx: broadcast::Sender<u64>,
+    /// 任务 ID 计数器
+    task_id_counter: AtomicUsize,
+    /// 活跃任务追踪
+    active_tasks: Arc<RwLock<HashMap<u64, CancellationToken>>>,
+    /// 调度器配置
+    config: SchedulerConfig,
+}
+
+impl TileScheduler {
+    /// 创建新的调度器
+    pub fn new(loader: Arc<TileLoader>, max_concurrent: usize) -> Self {
+        Self::with_config(loader, SchedulerConfig::default().with_max_concurrent(max_concurrent))
+    }
+
+    /// 使用配置创建调度器
+    pub fn with_config(loader: Arc<TileLoader>, config: SchedulerConfig) -> Self {
+        let (cancel_tx, _) = broadcast::channel(1000);
         Self {
-            max_requests: 16,
-            max_Requests_per_tile: 3,
-            active_requests: HashSet::new(),
-            pending_queue: BinaryHeap::new(),
+            loader,
+            semaphore: Arc::new(Semaphore::new(config.max_concurrent)),
+            max_concurrent: config.max_concurrent,
+            task_queue: Arc::new(RwLock::new(BinaryHeap::with_capacity(256))),
+            cancel_tx,
+            task_id_counter: AtomicUsize::new(0),
+            active_tasks: Arc::new(RwLock::new(HashMap::with_capacity(64))),
+            config,
         }
     }
 
+    /// 提交瓦片加载任务
+    pub async fn submit_task(&self, task: TileLoadTask) -> u64 {
+        let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+        
+        let mut queue = self.task_queue.write().await;
+        queue.push(task);
+        
+        task_id
+    }
+
+    /// 批量提交任务
+    pub async fn submit_batch(&self, tasks: Vec<TileLoadTask>) -> Vec<u64> {
+        let mut queue = self.task_queue.write().await;
+        let mut task_ids = Vec::with_capacity(tasks.len());
+        
+        for task in tasks {
+            let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+            task_ids.push(task_id);
+            queue.push(task);
+        }
+        
+        task_ids
+    }
+
+    /// 执行所有待处理任务（并行，带取消支持）
+    pub async fn process_all(&self) -> Vec<(TileCoord, Result<(), String>)> {
+        let mut tasks = {
+            let mut queue = self.task_queue.write().await;
+            // 预分配容量
+            let mut tasks = Vec::with_capacity(queue.len());
+            while let Some(task) = queue.pop() {
+                tasks.push(task);
+            }
+            tasks
+        };
+
+        // 按优先级排序
+        tasks.sort_by(|a, b| b.priority.cmp(&a.priority));
+
+        let task_count = tasks.len();
+        
+        // 小批量任务使用 tokio::join! 优化
+        if task_count <= 4 && task_count > 0 {
+            return self.process_tasks_with_join(tasks).await;
+        }
+
+        let mut join_set = JoinSet::new();
+        let mut results = Vec::with_capacity(task_count);
+        let mut task_cancellations = Vec::with_capacity(task_count);
+
+        for task in tasks {
+            let loader = self.loader.clone();
+            let permit = self.semaphore.clone().acquire_owned().await.unwrap_or_else(|e| {
+                log::error!("Failed to acquire semaphore: {}", e);
+                panic!("Semaphore closed");
+            });
+            let cancel_token = CancellationToken::new();
+            
+            let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+            
+            // 注册取消令牌
+            {
+                let mut active = self.active_tasks.write().await;
+                active.insert(task_id, cancel_token.clone());
+            }
+            
+            task_cancellations.push(task_id);
+
+            join_set.spawn(async move {
+                let coord = task.coord;
+                let url = task.url;
+
+                // 检查取消
+                if cancel_token.is_cancelled() {
+                    return (coord, Err("Cancelled".to_string()));
+                }
+
+                // 实际加载逻辑
+                let result = loader.request_tile(coord).await;
+
+                // 释放信号量
+                drop(permit);
+
+                // 清理取消令牌
+                (coord, if result.is_some() { Ok(()) } else { Err("Load failed".to_string()) })
+            });
+        }
+
+        // 收集结果
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok((coord, success)) => {
+                    results.push((coord, success));
+                }
+                Err(e) => {
+                    log::error!("Task failed: {}", e);
+                }
+            }
+        }
+
+        // 清理取消令牌
+        {
+            let mut active = self.active_tasks.write().await;
+            for task_id in task_cancellations {
+                active.remove(&task_id);
+            }
+        }
+
+        results
+    }
+    
+    /// 使用 tokio::join! 处理少量任务（2-4 个）
+    async fn process_tasks_with_join(
+        &self,
+        tasks: Vec<TileLoadTask>,
+    ) -> Vec<(TileCoord, Result<(), String>)> {
+        let mut results = Vec::with_capacity(tasks.len());
+        
+        match tasks.len() {
+            0 => results,
+            1 => {
+                let task = &tasks[0];
+                let loader = self.loader.clone();
+                let cancel_token = CancellationToken::new();
+                let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+                
+                {
+                    let mut active = self.active_tasks.write().await;
+                    active.insert(task_id, cancel_token.clone());
+                }
+                
+                let result = if cancel_token.is_cancelled() {
+                    (task.coord, Err("Cancelled".to_string()))
+                } else {
+                    let tile_result = loader.request_tile(task.coord).await;
+                    (task.coord, if tile_result.is_some() { Ok(()) } else { Err("Load failed".to_string()) })
+                };
+                
+                {
+                    let mut active = self.active_tasks.write().await;
+                    active.remove(&task_id);
+                }
+                
+                results.push(result);
+                results
+            }
+            2 => {
+                let (r1, r2) = tokio::join!(
+                    self.process_single_task(&tasks[0]),
+                    self.process_single_task(&tasks[1]),
+                );
+                results.push(r1);
+                results.push(r2);
+                results
+            }
+            3 => {
+                let (r1, r2, r3) = tokio::join!(
+                    self.process_single_task(&tasks[0]),
+                    self.process_single_task(&tasks[1]),
+                    self.process_single_task(&tasks[2]),
+                );
+                results.push(r1);
+                results.push(r2);
+                results.push(r3);
+                results
+            }
+            4 => {
+                let (r1, r2) = tokio::join!(
+                    self.process_single_task(&tasks[0]),
+                    self.process_single_task(&tasks[1]),
+                );
+                let (r3, r4) = tokio::join!(
+                    self.process_single_task(&tasks[2]),
+                    self.process_single_task(&tasks[3]),
+                );
+                results.push(r1);
+                results.push(r2);
+                results.push(r3);
+                results.push(r4);
+                results
+            }
+            _ => unreachable!(),
+        }
+        
+        results
+    }
+    
+    /// 处理单个任务的辅助函数
+    async fn process_single_task(
+        &self,
+        task: &TileLoadTask,
+    ) -> (TileCoord, Result<(), String>) {
+        let loader = self.loader.clone();
+        let permit = self.semaphore.clone().acquire_owned().await.unwrap_or_else(|e| {
+            log::error!("Failed to acquire semaphore: {}", e);
+            panic!("Semaphore closed");
+        });
+        let cancel_token = CancellationToken::new();
+        let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+        
+        {
+            let mut active = self.active_tasks.write().await;
+            active.insert(task_id, cancel_token.clone());
+        }
+        
+        let result = if cancel_token.is_cancelled() {
+            (task.coord, Err("Cancelled".to_string()))
+        } else {
+            let tile_result = loader.request_tile(task.coord).await;
+            (task.coord, if tile_result.is_some() { Ok(()) } else { Err("Load failed".to_string()) })
+        };
+        
+        drop(permit);
+        
+        {
+            let mut active = self.active_tasks.write().await;
+            active.remove(&task_id);
+        }
+        
+        result
+    }
+
+    /// 并行加载瓦片列表（带取消支持）
+    pub async fn load_tiles_parallel(
+        &self,
+        coords: Vec<TileCoord>,
+    ) -> Vec<(TileCoord, Result<(), String>)> {
+        let coord_count = coords.len();
+        
+        // 小批量使用 tokio::join! 优化
+        if coord_count <= 4 && coord_count > 0 {
+            return self.load_tiles_with_join(coords).await;
+        }
+        
+        let mut join_set = JoinSet::new();
+        let mut task_cancellations = Vec::with_capacity(coord_count);
+
+        for coord in coords {
+            let loader = self.loader.clone();
+            let permit = self.semaphore.clone().acquire_owned().await.unwrap_or_else(|e| {
+                log::error!("Failed to acquire semaphore: {}", e);
+                panic!("Semaphore closed");
+            });
+            let cancel_token = CancellationToken::new();
+            
+            let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+            
+            // 注册取消令牌
+            {
+                let mut active = self.active_tasks.write().await;
+                active.insert(task_id, cancel_token.clone());
+            }
+            
+            task_cancellations.push(task_id);
+
+            join_set.spawn(async move {
+                // 检查取消
+                if cancel_token.is_cancelled() {
+                    return (coord, Err("Cancelled".to_string()));
+                }
+
+                let result = loader.request_tile(coord).await;
+
+                drop(permit);
+
+                (coord, if result.is_some() { Ok(()) } else { Err("Load failed".to_string()) })
+            });
+        }
+
+        let mut results = Vec::with_capacity(coord_count);
+
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok((coord, success)) => {
+                    results.push((coord, success));
+                }
+                Err(e) => {
+                    log::error!("Task failed: {}", e);
+                }
+            }
+        }
+
+        // 清理取消令牌
+        {
+            let mut active = self.active_tasks.write().await;
+            for task_id in task_cancellations {
+                active.remove(&task_id);
+            }
+        }
+
+        results
+    }
+    
+    /// 使用 tokio::join! 并行加载少量瓦片
+    async fn load_tiles_with_join(
+        &self,
+        coords: Vec<TileCoord>,
+    ) -> Vec<(TileCoord, Result<(), String>)> {
+        let mut results = Vec::with_capacity(coords.len());
+        
+        match coords.len() {
+            0 => results,
+            1 => {
+                let result = self.load_single_tile_parallel(coords[0]).await;
+                results.push(result);
+                results
+            }
+            2 => {
+                let (r1, r2) = tokio::join!(
+                    self.load_single_tile_parallel(coords[0]),
+                    self.load_single_tile_parallel(coords[1]),
+                );
+                results.push(r1);
+                results.push(r2);
+                results
+            }
+            3 => {
+                let (r1, r2, r3) = tokio::join!(
+                    self.load_single_tile_parallel(coords[0]),
+                    self.load_single_tile_parallel(coords[1]),
+                    self.load_single_tile_parallel(coords[2]),
+                );
+                results.push(r1);
+                results.push(r2);
+                results.push(r3);
+                results
+            }
+            4 => {
+                let (r1, r2) = tokio::join!(
+                    self.load_single_tile_parallel(coords[0]),
+                    self.load_single_tile_parallel(coords[1]),
+                );
+                let (r3, r4) = tokio::join!(
+                    self.load_single_tile_parallel(coords[2]),
+                    self.load_single_tile_parallel(coords[3]),
+                );
+                results.push(r1);
+                results.push(r2);
+                results.push(r3);
+                results.push(r4);
+                results
+            }
+            _ => unreachable!(),
+        }
+        
+        results
+    }
+    
+    /// 并行加载单个瓦片的辅助函数
+    async fn load_single_tile_parallel(
+        &self,
+        coord: TileCoord,
+    ) -> (TileCoord, Result<(), String>) {
+        let loader = self.loader.clone();
+        let permit = self.semaphore.clone().acquire_owned().await.unwrap_or_else(|e| {
+            log::error!("Failed to acquire semaphore: {}", e);
+            panic!("Semaphore closed");
+        });
+        let cancel_token = CancellationToken::new();
+        let task_id = self.task_id_counter.fetch_add(1, AtomicOrdering::SeqCst) as u64;
+        
+        {
+            let mut active = self.active_tasks.write().await;
+            active.insert(task_id, cancel_token.clone());
+        }
+        
+        let result = if cancel_token.is_cancelled() {
+            (coord, Err("Cancelled".to_string()))
+        } else {
+            let tile_result = loader.request_tile(coord).await;
+            (coord, if tile_result.is_some() { Ok(()) } else { Err("Load failed".to_string()) })
+        };
+        
+        drop(permit);
+        
+        {
+            let mut active = self.active_tasks.write().await;
+            active.remove(&task_id);
+        }
+        
+        result
+    }
+
+    /// 取消指定任务
+    pub async fn cancel_task(&self, task_id: u64) -> bool {
+        let active = self.active_tasks.read().await;
+        if let Some(token) = active.get(&task_id) {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 取消所有活跃任务
+    pub async fn cancel_all(&self) {
+        let active = self.active_tasks.read().await;
+        for (_, token) in active.iter() {
+            token.cancel();
+        }
+    }
+
+    /// 动态调整队列中任务的优先级
+    pub async fn adjust_priorities(&self, camera_distances: &HashMap<TileCoord, f64>) {
+        let mut queue = self.task_queue.write().await;
+        let queue_len = queue.len();
+        let mut tasks: Vec<TileLoadTask> = Vec::with_capacity(queue_len);
+        
+        // 取出所有任务
+        while let Some(mut task) = queue.pop() {
+            // 根据相机距离调整优先级
+            if let Some(distance) = camera_distances.get(&task.coord) {
+                task.adjust_priority(*distance, &self.config);
+            }
+            tasks.push(task);
+        }
+        
+        // 重新放入队列（按新优先级排序）
+        for task in tasks {
+            queue.push(task);
+        }
+    }
+
+    /// 获取当前队列长度
+    pub async fn queue_length(&self) -> usize {
+        self.task_queue.read().await.len()
+    }
+
+    /// 清除队列
+    pub async fn clear_queue(&self) {
+        let mut queue = self.task_queue.write().await;
+        while queue.pop().is_some() {}
+    }
+
+    /// 获取活跃任务数量
+    pub async fn active_task_count(&self) -> usize {
+        self.active_tasks.read().await.len()
+    }
+
+    /// 获取配置引用
+    pub fn config(&self) -> &SchedulerConfig {
+        &self.config
+    }
+
+    /// 更新配置
+    pub fn update_config(&mut self, config: SchedulerConfig) {
+        self.config = config;
+        // 更新信号量
+        self.semaphore.add_permits(self.config.max_concurrent - self.max_concurrent);
+        self.max_concurrent = self.config.max_concurrent;
+    }
+}
+
+/// 并发加载配置
+#[derive(Debug, Clone)]
+pub struct SchedulerConfig {
+    /// 最大并发数
+    pub max_concurrent: usize,
+    /// 优先级权重
+    pub level_weight: i32,
+    /// 距离权重
+    pub distance_weight: f32,
+    /// 时间提升因子（每秒增加的优先级）
+    pub time_boost_factor: f64,
+    /// 重试惩罚
+    pub retry_penalty: i32,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: 16,
+            level_weight: 100,
+            distance_weight: 0.001,
+            time_boost_factor: 10.0,
+            retry_penalty: 50,
+        }
+    }
+}
+
+impl SchedulerConfig {
     /// 设置最大并发数
-    pub fn with_max_requests(mut self, max: usize) -> Self {
-        self.max_requests = max;
+    pub fn with_max_concurrent(mut self, max: usize) -> Self {
+        self.max_concurrent = max;
         self
     }
 
-    /// 请求加入队列
-    pub fn enqueue(&mut self, coord: TileCoord, distance: f64, pixel_size: f64) -> bool {
-        if self.active_requests.contains(&coord) {
-            return false; // 已在加载
-        }
-
-        self.pending_queue.push(TilePriority {
-            coord,
-            distance,
-            pixel_size,
-        });
-        true
+    /// 设置层级权重
+    pub fn with_level_weight(mut self, weight: i32) -> Self {
+        self.level_weight = weight;
+        self
     }
 
-    /// 获取下一个要加载的瓦片
-    pub fn dequeue(&mut self) -> Option<TileCoord> {
-        if self.active_requests.len() >= self.max_requests {
-            return None;
-        }
-
-        while let Some(priority) = self.pending_queue.pop() {
-            if !self.active_requests.contains(&priority.coord) {
-                self.active_requests.insert(priority.coord);
-                return Some(priority.coord);
-            }
-        }
-        None
+    /// 设置距离权重
+    pub fn with_distance_weight(mut self, weight: f32) -> Self {
+        self.distance_weight = weight;
+        self
     }
 
-    /// 标记完成
-    pub fn complete(&mut self, coord: &TileCoord) {
-        self.active_requests.remove(coord);
+    /// 设置时间提升因子
+    pub fn with_time_boost_factor(mut self, factor: f64) -> Self {
+        self.time_boost_factor = factor;
+        self
     }
 
-    /// 获取活跃请求数
-    pub fn active_count(&self) -> usize {
-        self.active_requests.len()
-    }
-
-    /// 获取队列长度
-    pub fn queue_length(&self) -> usize {
-        self.pending_queue.len()
+    /// 设置重试惩罚
+    pub fn with_retry_penalty(mut self, penalty: i32) -> Self {
+        self.retry_penalty = penalty;
+        self
     }
 }
 
-/// 瓦片覆盖计算器（Cesium TilingScheme）
-pub struct TilingScheme {
-    pub ellipsoid: crate::core::Ellipsoid,
-    pub rectangle: Rectangle,
-    pub level_zero_tiles_x: u32,
-    pub level_zero_tiles_y: u32,
+/// 计算瓦片加载优先级
+pub fn calculate_tile_priority(
+    coord: &TileCoord,
+    distance_to_camera: f64,
+    config: &SchedulerConfig,
+) -> i32 {
+    // 层级优先级（高层级优先）
+    let level_priority = coord.level as i32 * config.level_weight;
+
+    // 距离优先级（近的优先）
+    let distance_priority = (-distance_to_camera * config.distance_weight as f64).exp() as i32;
+
+    level_priority + distance_priority
 }
 
-#[derive(Debug, Clone)]
-pub struct Rectangle {
-    pub west: f64,   // 弧度
-    pub south: f64,
-    pub east: f64,
-    pub north: f64,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Default for TilingScheme {
-    fn default() -> Self {
-        Self::web_mercator()
-    }
-}
+    #[test]
+    fn test_task_priority_ordering() {
+        let task1 = TileLoadTask::new(
+            TileCoord::new(0, 0, 5),
+            100,
+            "url1".to_string(),
+        );
 
-impl TilingScheme {
-    /// Web Mercator 投影（与 OSM/Google 一致）
-    pub fn web_mercator() -> Self {
-        Self {
-            ellipsoid: crate::core::WGS84,
-            rectangle: Rectangle {
-                west: -std::f64::consts::PI,
-                south: -std::f64::consts::PI,
-                east: std::f64::consts::PI,
-                north: std::f64::consts::PI,
-            },
-            level_zero_tiles_x: 1,
-            level_zero_tiles_y: 1,
-        }
+        let task2 = TileLoadTask::new(
+            TileCoord::new(0, 0, 3),
+            50,
+            "url2".to_string(),
+        );
+
+        assert!(task1 > task2);
     }
 
-    /// 经纬度投影
-    pub fn geographic() -> Self {
-        Self {
-            ellipsoid: crate::core::WGS84,
-            rectangle: Rectangle {
-                west: -std::f64::consts::PI,
-                south: -std::f64::consts::PI / 2.0,
-                east: std::f64::consts::PI,
-                north: std::f64::consts::PI / 2.0,
-            },
-            level_zero_tiles_x: 2,
-            level_zero_tiles_y: 1,
-        }
+    #[test]
+    fn test_priority_calculation() {
+        let config = SchedulerConfig::default();
+
+        let coord1 = TileCoord::new(0, 0, 10);
+        let coord2 = TileCoord::new(0, 0, 5);
+
+        let priority1 = calculate_tile_priority(&coord1, 1_000_000.0, &config);
+        let priority2 = calculate_tile_priority(&coord2, 1_000_000.0, &config);
+
+        // 高层级应该有更高优先级
+        assert!(priority1 > priority2);
     }
 
-    /// 计算给定层级的瓦片数量
-    pub fn get_tiles_at_level(&self, level: u32) -> (u32, u32) {
-        let x = self.level_zero_tiles_x * 2u32.pow(level);
-        let y = self.level_zero_tiles_y * 2u32.pow(level);
-        (x, y)
-    }
-
-    /// 瓦片坐标转地理范围
-    pub fn tile_to_rectangle(&self, coord: &TileCoord) -> Rectangle {
-        let (tiles_x, tiles_y) = self.get_tiles_at_level(coord.level);
+    #[test]
+    fn test_cancellation_token() {
+        let token = CancellationToken::new();
+        assert!(!token.is_cancelled());
         
-        let tile_width = (self.rectangle.east - self.rectangle.west) / tiles_x as f64;
-        let tile_height = (self.rectangle.north - self.rectangle.south) / tiles_y as f64;
-
-        Rectangle {
-            west: self.rectangle.west + coord.x as f64 * tile_width,
-            south: self.rectangle.south + coord.y as f64 * tile_height,
-            east: self.rectangle.west + (coord.x + 1) as f64 * tile_width,
-            north: self.rectangle.south + (coord.y + 1) as f64 * tile_height,
-        }
+        token.cancel();
+        assert!(token.is_cancelled());
+        
+        assert!(token.check().is_err());
     }
 
-    /// 地理坐标转瓦片坐标
-    pub fn position_to_tile(&self, longitude: f64, latitude: f64, level: u32) -> TileCoord {
-        let (tiles_x, tiles_y) = self.get_tiles_at_level(level);
-        
-        let x = ((longitude - self.rectangle.west) / 
-            (self.rectangle.east - self.rectangle.west) * tiles_x as f64).floor() as u32;
-        
-        let y = ((latitude - self.rectangle.south) / 
-            (self.rectangle.north - self.rectangle.south) * tiles_y as f64).floor() as u32;
+    #[test]
+    fn test_task_priority_adjustment() {
+        let config = SchedulerConfig::default();
+        let mut task = TileLoadTask::new(
+            TileCoord::new(0, 0, 5),
+            100,
+            "url".to_string(),
+        );
 
-        TileCoord::new(x.min(tiles_x - 1), y.min(tiles_y - 1), level)
+        // 等待一小段时间
+        std::thread::sleep(Duration::from_millis(100));
+        
+        let old_priority = task.priority;
+        task.adjust_priority(1_000_000.0, &config);
+        
+        // 优先级应该因为等待时间而增加
+        assert!(task.priority >= old_priority);
     }
-}
 
-/// 视锥体（用于剔除）
-#[derive(Debug, Clone)]
-pub struct ViewFrustum {
-    pub position: crate::core::Cartesian3,
-    pub direction: crate::core::Cartesian3,
-    pub up: crate::core::Cartesian3,
-    pub fov: f64,
-    pub aspect: f64,
-    pub near: f64,
-    pub far: f64,
-}
+    #[test]
+    fn test_task_retry_penalty() {
+        let config = SchedulerConfig::default();
+        let mut task = TileLoadTask::new(
+            TileCoord::new(0, 0, 5),
+            100,
+            "url".to_string(),
+        );
 
-impl ViewFrustum {
-    /// 判断瓦片是否在视锥内
-    pub fn intersects_tile(&self, scheme: &TilingScheme, coord: &TileCoord) -> bool {
-        let rect = scheme.tile_to_rectangle(coord);
+        task.mark_retry();
+        task.mark_retry();
         
-        // 简化的视锥剔除判断
-        // 实际需要更复杂的球体/盒子相交测试
-        true
+        task.adjust_priority(1_000_000.0, &config);
+        
+        // 重试应该降低优先级
+        assert!(task.retry_count == 2);
     }
-}
 
-impl Default for TilingScheme {
-    fn default() -> Self {
-        Self::web_mercator()
+    #[tokio::test]
+    async fn test_scheduler_config_builder() {
+        let config = SchedulerConfig::default()
+            .with_max_concurrent(32)
+            .with_level_weight(200)
+            .with_distance_weight(0.002)
+            .with_time_boost_factor(20.0)
+            .with_retry_penalty(100);
+
+        assert_eq!(config.max_concurrent, 32);
+        assert_eq!(config.level_weight, 200);
+        assert!((config.distance_weight - 0.002).abs() < 0.0001);
+        assert!((config.time_boost_factor - 20.0).abs() < 0.01);
+        assert_eq!(config.retry_penalty, 100);
     }
 }

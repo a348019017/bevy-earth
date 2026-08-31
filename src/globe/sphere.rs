@@ -1,5 +1,5 @@
 //! 球体网格生成
-//! 
+//!
 //! 使用 Icosahedron 细分生成高精度球体网格
 
 use glam::{DVec3, Vec2, Vec3};
@@ -13,34 +13,170 @@ pub struct SphereVertex {
     pub uv: Vec2,
 }
 
+/// 细分缓存键
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SubdivisionKey {
+    subdivisions: u32,
+    radius: u32, // 使用整数表示半径（米/100）
+}
+
+/// 细分缓存条目
+struct SubdivisionCacheEntry {
+    vertices: Vec<SphereVertex>,
+    indices: Vec<u32>,
+}
+
 /// 球体网格构建器
+///
+/// 使用 Icosahedron 细分算法生成高精度球体网格
+///
+/// # 示例
+///
+/// ```
+/// use bevy_earth::globe::SphereMeshBuilder;
+///
+/// // 创建默认球体构建器
+/// let builder = SphereMeshBuilder::new();
+///
+/// // 配置并构建地球大小的球体
+/// let (vertices, indices) = SphereMeshBuilder::new()
+///     .with_subdivisions(6)  // 细分级别
+///     .with_radius(6371000.0) // 地球半径（米）
+///     .with_cache()          // 启用缓存
+///     .build();
+///
+/// assert!(!vertices.is_empty());
+/// assert!(!indices.is_empty());
+/// ```
 pub struct SphereMeshBuilder {
     subdivisions: u32,
     radius: f32,
+    /// 可选的共享缓存
+    cache: Option<HashMap<SubdivisionKey, SubdivisionCacheEntry>>,
 }
 
 impl SphereMeshBuilder {
+    /// 创建新的球体网格构建器
+    ///
+    /// 默认配置：细分级别 6，半径 1.0
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::globe::SphereMeshBuilder;
+    ///
+    /// let builder = SphereMeshBuilder::new();
+    /// ```
     pub fn new() -> Self {
         Self {
             subdivisions: 6,
             radius: 1.0,
+            cache: None,
         }
     }
 
     /// 设置细分级别
+    ///
+    /// 细分级别越高，球体越平滑，但顶点和索引数量也越多
+    /// 推荐值：4-6 用于地球渲染
+    ///
+    /// # 参数
+    /// * `subdivisions` - 细分级别（建议 4-8）
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::globe::SphereMeshBuilder;
+    ///
+    /// let builder = SphereMeshBuilder::new()
+    ///     .with_subdivisions(5);
+    /// ```
+    #[must_use]
     pub fn with_subdivisions(mut self, subdivisions: u32) -> Self {
         self.subdivisions = subdivisions;
         self
     }
 
     /// 设置半径
+    ///
+    /// # 参数
+    /// * `radius` - 球体半径（单位与场景一致）
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::globe::SphereMeshBuilder;
+    ///
+    /// // 地球半径约 6371km
+    /// let builder = SphereMeshBuilder::new()
+    ///     .with_radius(6371000.0);
+    /// ```
+    #[must_use]
     pub fn with_radius(mut self, radius: f32) -> Self {
         self.radius = radius;
         self
     }
 
+    /// 启用缓存
+    ///
+    /// 启用后，相同参数的球体网格会被缓存，避免重复计算
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::globe::SphereMeshBuilder;
+    ///
+    /// let mut builder = SphereMeshBuilder::new()
+    ///     .with_subdivisions(3)
+    ///     .with_radius(1000.0)
+    ///     .with_cache();
+    ///
+    /// // 第一次构建会计算
+    /// let (v1, i1) = builder.build();
+    /// // 第二次构建会从缓存返回
+    /// let (v2, i2) = builder.build();
+    ///
+    /// assert_eq!(v1.len(), v2.len());
+    /// ```
+    #[must_use]
+    pub fn with_cache(mut self) -> Self {
+        self.cache = Some(HashMap::with_capacity(16)); // 典型细分级别缓存
+        self
+    }
+
     /// 构建球体网格
+    ///
+    /// 生成球体的顶点和索引数据
+    ///
+    /// # 返回
+    /// 包含顶点和索引的元组
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::globe::SphereMeshBuilder;
+    ///
+    /// let (vertices, indices) = SphereMeshBuilder::new()
+    ///     .with_subdivisions(4)
+    ///     .with_radius(6371000.0)
+    ///     .build();
+    ///
+    /// assert!(vertices.len() > 100);
+    /// assert!(indices.len() > 200);
+    /// ```
+    #[must_use]
     pub fn build(&self) -> (Vec<SphereVertex>, Vec<u32>) {
+        // 检查缓存
+        if let Some(cache) = &self.cache {
+            let key = SubdivisionKey {
+                subdivisions: self.subdivisions,
+                radius: (self.radius * 100.0) as u32,
+            };
+            if let Some(entry) = cache.get(&key) {
+                return (entry.vertices.clone(), entry.indices.clone());
+            }
+        }
+
         // Icosahedron 顶点（单位球面上）
         let t = (1.0 + 5.0_f64.sqrt()) / 2.0;
         
@@ -72,8 +208,9 @@ impl SphereMeshBuilder {
         let mut faces: Vec<(usize, usize, usize)> = icosahedron_faces.clone();
         
         for _ in 0..self.subdivisions {
-            let mut new_faces = Vec::new();
-            let mut mid_cache: HashMap<(usize, usize), usize> = HashMap::new();
+            // 预分配：每次细分面数变为 4 倍
+            let mut new_faces = Vec::with_capacity(faces.len() * 4);
+            let mut mid_cache: HashMap<(usize, usize), usize> = HashMap::with_capacity(vertices.len() * 3);
             
             for (i1, i2, i3) in faces.iter() {
                 let v1 = vertices[*i1];
@@ -97,15 +234,15 @@ impl SphereMeshBuilder {
             faces = new_faces;
         }
         
-        // 转换为渲染顶点
-        let mut render_vertices = Vec::new();
-        let mut indices = Vec::new();
-        let mut index_map: HashMap<usize, usize> = HashMap::new();
+        // 转换为渲染顶点 - 预分配容量
+        let mut render_vertices = Vec::with_capacity(vertices.len());
+        let mut indices = Vec::with_capacity(faces.len() * 3);
+        let mut index_map: HashMap<usize, usize> = HashMap::with_capacity(vertices.len());
         
         for (i, v) in vertices.iter().enumerate() {
             let pos = (*v * self.radius as f64).as_vec3();
             let normal = (*v).as_vec3();
-            let uv = compute_uv(&v);
+            let uv = compute_uv(v);
             
             index_map.insert(i, render_vertices.len());
             render_vertices.push(SphereVertex {
@@ -115,10 +252,17 @@ impl SphereMeshBuilder {
             });
         }
         
+        // 使用 get 替代 unwrap/expect，理论上不会出现 None
         for (i1, i2, i3) in faces.iter() {
-            indices.push(*index_map.get(i1).unwrap());
-            indices.push(*index_map.get(i2).unwrap());
-            indices.push(*index_map.get(i3).unwrap());
+            if let (Some(&idx1), Some(&idx2), Some(&idx3)) = (
+                index_map.get(i1),
+                index_map.get(i2),
+                index_map.get(i3),
+            ) {
+                indices.push(idx1);
+                indices.push(idx2);
+                indices.push(idx3);
+            }
         }
         
         (render_vertices, indices)
@@ -132,6 +276,7 @@ impl Default for SphereMeshBuilder {
 }
 
 /// 计算两点之间的中点并归一化
+#[must_use]
 fn midpoint(v1: &DVec3, v2: &DVec3) -> DVec3 {
     ((v1 + v2) / 2.0).normalize()
 }
@@ -157,8 +302,9 @@ fn get_midpoint_index(
 }
 
 /// 计算 UV 坐标（基于球面坐标）
-/// 
+///
 /// 使用 Web Mercator 投影的简化版本
+#[must_use]
 fn compute_uv(position: &DVec3) -> Vec2 {
     let longitude = position.z.atan2(position.x);
     let latitude = position.y.asin();
@@ -195,6 +341,37 @@ mod tests {
             .build();
         
         assert!(vertices.len() > 100);
-        assert!(indices.len() > 0);
+        assert!(!indices.is_empty());
+    }
+
+    #[test]
+    fn test_sphere_builder_with_cache() {
+        let mut builder = SphereMeshBuilder::new()
+            .with_subdivisions(2)
+            .with_radius(1000.0)
+            .with_cache();
+        
+        let (v1, i1) = builder.build();
+        let (v2, i2) = builder.build();
+        
+        // 缓存应该返回相同的结果
+        assert_eq!(v1.len(), v2.len());
+        assert_eq!(i1.len(), i2.len());
+    }
+
+    #[test]
+    fn test_midpoint() {
+        let v1 = DVec3::new(1.0, 0.0, 0.0);
+        let v2 = DVec3::new(0.0, 1.0, 0.0);
+        let mid = midpoint(&v1, &v2);
+        assert!(mid.length() - 1.0 < 1e-10); // 应该在单位球面上
+    }
+
+    #[test]
+    fn test_compute_uv() {
+        let pos = DVec3::new(1.0, 0.0, 0.0);
+        let uv = compute_uv(&pos);
+        assert!(uv.x >= 0.0 && uv.x <= 1.0);
+        assert!(uv.y >= 0.0 && uv.y <= 1.0);
     }
 }

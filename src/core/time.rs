@@ -18,11 +18,13 @@ pub struct JulianDate {
 impl JulianDate {
     /// 从 SystemTime 创建
     pub fn from_system_time(time: SystemTime) -> Self {
-        let duration = time.duration_since(UNIX_EPOCH).unwrap();
-        let days = duration.as_secs() as f64 / 86400.0;
+        let duration = time.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let days = duration / 86400.0;
         Self {
             days: 2440587.5 + days,  // Unix 起始日期的儒略日
-            seconds_of_day: (duration.as_secs() % 86400) as f64,
+            seconds_of_day: (duration % 86400.0).floor(),
         }
     }
 

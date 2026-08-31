@@ -18,6 +18,12 @@ env_logger = "0.11"
 anyhow = "1"
 futures = "0.3"
 rustc-hash = "2"
+parking_lot = "0.12"
+flate2 = "1.0"
+# LRU 缓存 - 替换自定义实现
+lru = "0.12"
+# 小数组优化 - 减少堆分配
+smallvec = { version = "1.13", features = ["union"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -33,3 +39,10 @@ crate-type = ["cdylib", "rlib"]
 opt-level = "z"
 lto = true
 codegen-units = 1
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "terrain_bench"
+harness = false

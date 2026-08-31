@@ -22,7 +22,7 @@ impl TerrainTileNode {
         
         Self {
             coord,
-            children: Vec::new(),
+            children: Vec::with_capacity(4), // 四叉树最多 4 个子节点
             parent: None,
             refinement: 0,
             renderable: false,
@@ -70,7 +70,7 @@ impl QuadtreeTerrain {
             max_geometry_error: 1000.0,
             min_zoom: 0,
             max_zoom: 19,
-            tiles: HashMap::new(),
+            tiles: HashMap::with_capacity(256),
         }
     }
 
@@ -96,7 +96,7 @@ impl QuadtreeTerrain {
         camera_direction: &Vec3,
         frustum: &ViewFrustum,
     ) -> Vec<TileCoord> {
-        let mut visible = Vec::new();
+        let mut visible = Vec::with_capacity(self.max_tiles.min(500));
         
         // 从层级0开始遍历
         self.visit_tile(

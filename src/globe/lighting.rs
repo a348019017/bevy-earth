@@ -25,10 +25,11 @@ pub struct Atmosphere {
 
 impl Default for Atmosphere {
     fn default() -> Self {
+        use crate::utils::constants::EARTH_RADIUS_METERS;
         Self {
             sun_direction: Vec3::new(0.5, 0.5, 0.5).normalize(),
-            atmosphere_radius: 6471000.0,
-            earth_radius: 6371000.0,
+            atmosphere_radius: EARTH_RADIUS_METERS + 100000.0,
+            earth_radius: EARTH_RADIUS_METERS,
             // 天空蓝色 Rayleigh 散射
             rayleigh_scattering: Vec3::new(5.8e-6, 13.5e-6, 33.1e-6),
             // 白色 Mie 散射

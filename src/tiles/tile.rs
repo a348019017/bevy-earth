@@ -1,8 +1,27 @@
 //! 瓦片定义
+//!
+//! 提供瓦片坐标、状态和数据结构定义
 
 use std::fmt;
 
 /// 瓦片坐标 (XYZ)
+///
+/// 用于标识 XYZ 瓦片系统中的唯一瓦片位置
+///
+/// # 示例
+///
+/// ```
+/// use bevy_earth::tiles::TileCoord;
+///
+/// // 创建瓦片坐标
+/// let tile = TileCoord::new(5, 10, 3);
+/// assert_eq!(tile.level, 3);
+/// assert_eq!(tile.x, 5);
+/// assert_eq!(tile.y, 10);
+///
+/// // 验证坐标有效性
+/// assert!(tile.is_valid());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileCoord {
     pub x: u32,
@@ -11,11 +30,40 @@ pub struct TileCoord {
 }
 
 impl TileCoord {
+    /// 创建新的瓦片坐标
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::tiles::TileCoord;
+    ///
+    /// let tile = TileCoord::new(1, 1, 1);
+    /// assert!(tile.is_valid());
+    /// ```
     pub fn new(x: u32, y: u32, level: u32) -> Self {
         Self { x, y, level }
     }
 
     /// 获取父级瓦片坐标
+    ///
+    /// 返回当前瓦片的父级瓦片（层级减 1，坐标除以 2）
+    /// 如果当前是 0 级，返回 None
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::tiles::TileCoord;
+    ///
+    /// let tile = TileCoord::new(5, 5, 3);
+    /// let parent = tile.parent().unwrap();
+    /// assert_eq!(parent.level, 2);
+    /// assert_eq!(parent.x, 2);
+    /// assert_eq!(parent.y, 2);
+    ///
+    /// // 0 级没有父级
+    /// let root = TileCoord::new(0, 0, 0);
+    /// assert!(root.parent().is_none());
+    /// ```
     pub fn parent(&self) -> Option<Self> {
         if self.level == 0 {
             None
@@ -29,6 +77,23 @@ impl TileCoord {
     }
 
     /// 获取子级瓦片坐标
+    ///
+    /// 返回当前瓦片的 4 个子瓦片（层级加 1）
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::tiles::TileCoord;
+    ///
+    /// let tile = TileCoord::new(1, 1, 1);
+    /// let children = tile.children();
+    ///
+    /// assert_eq!(children.len(), 4);
+    /// assert_eq!(children[0], TileCoord::new(2, 2, 2));
+    /// assert_eq!(children[1], TileCoord::new(3, 2, 2));
+    /// assert_eq!(children[2], TileCoord::new(2, 3, 2));
+    /// assert_eq!(children[3], TileCoord::new(3, 3, 2));
+    /// ```
     pub fn children(&self) -> [Self; 4] {
         let level = self.level + 1;
         let x = self.x * 2;
@@ -42,11 +107,40 @@ impl TileCoord {
     }
 
     /// 瓦片总数（2^level）
+    ///
+    /// 返回指定层级下的瓦片总数（单侧）
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::tiles::TileCoord;
+    ///
+    /// let tile = TileCoord::new(0, 0, 5);
+    /// assert_eq!(tile.max_tiles(), 32); // 2^5
+    /// ```
     pub fn max_tiles(&self) -> u32 {
         2u32.pow(self.level)
     }
 
     /// 验证坐标是否有效
+    ///
+    /// 检查瓦片坐标是否在有效范围内：
+    /// - 层级 < 20
+    /// - x, y 坐标不超过该层级的最大瓦片数
+    ///
+    /// # 示例
+    ///
+    /// ```
+    /// use bevy_earth::tiles::TileCoord;
+    ///
+    /// // 有效坐标
+    /// assert!(TileCoord::new(0, 0, 0).is_valid());
+    /// assert!(TileCoord::new(5, 5, 3).is_valid());
+    ///
+    /// // 无效坐标（超出范围）
+    /// assert!(!TileCoord::new(10, 10, 3).is_valid()); // x, y 超出 2^3=8
+    /// assert!(!TileCoord::new(0, 0, 25).is_valid()); // 层级过高
+    /// ```
     pub fn is_valid(&self) -> bool {
         self.level < 20 && 
         self.x < self.max_tiles() && 

@@ -57,7 +57,7 @@ impl EarthEntity {
             color: None,
             visible: true,
             pickable: true,
-            properties: std::collections::HashMap::new(),
+            properties: std::collections::HashMap::with_capacity(8),
         }
     }
 
@@ -125,7 +125,14 @@ pub struct EntityCollection {
 impl EntityCollection {
     pub fn new() -> Self {
         Self {
-            entities: std::collections::HashMap::new(),
+            entities: std::collections::HashMap::with_capacity(64),
+        }
+    }
+    
+    /// 创建带预估容量的集合
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entities: std::collections::HashMap::with_capacity(capacity),
         }
     }
 
